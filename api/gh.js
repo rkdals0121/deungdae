@@ -1,16 +1,14 @@
-// 등대 앱 → GitHub 중계. 토큰은 Vercel 환경변수 GH_TOKEN 에만 있고 브라우저에는 없다.
+// 이 함수가 배포된 프로젝트는 Vercel Authentication으로 모든 배포를 보호한다.
 // 앱이 실제로 쓰는 요청만 통과시킨다: 수신함 파일 4개 읽기, decisions.json 쓰기, 실행 요청 2종.
 const REPO = "rkdals0121/notice-watcher";
 const READABLE = /^\/contents\/state\/(inbox|decisions|notion_links|config)\.json(\?.*)?$/;
 const WRITABLE = /^\/contents\/state\/decisions\.json$/;
 const EVENTS = new Set(["inbox_action", "watch_now"]);
+const { githubAppToken } = require("../lib/github-app");
 
 module.exports = async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Deungdae-Proxy", "1");
-  const token = (process.env.GH_TOKEN || "").trim();
-  if (!token) return res.status(503).json({ error: "not_configured" });
-
   // 이 앱 화면에서 보낸 요청만 받는다 (다른 사이트가 끼워 보내는 요청 차단)
   const site = req.headers["sec-fetch-site"];
   if (site && site !== "same-origin") return res.status(403).json({ error: "forbidden" });
@@ -34,6 +32,17 @@ module.exports = async (req, res) => {
     body = JSON.stringify({ event_type: b.event_type, client_payload: payload });
   } else {
     return res.status(404).json({ error: "not_allowed" });
+  }
+
+  if (!process.env.GH_APP_CREDENTIALS && !process.env.GH_TOKEN) {
+    return res.status(503).json({ error: "not_configured" });
+  }
+  let token;
+  try {
+    token = process.env.GH_APP_CREDENTIALS ? await githubAppToken(REPO) : process.env.GH_TOKEN.trim();
+  } catch (error) {
+    console.error("GitHub App authentication failed:", error.message);
+    return res.status(502).json({ error: "server_token_rejected" });
   }
 
   const r = await fetch(`https://api.github.com/repos/${REPO}${path}`, {
