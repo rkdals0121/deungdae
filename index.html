@@ -94,7 +94,7 @@
   .section .cnt { color: var(--ink-3); font-size: 12px; }
   .section.urgent h3 { color: var(--lamp); }
 
-  .card { position: relative; background: var(--rock); border: 1px solid var(--rock-line); border-radius: 14px; padding: 14px 16px 12px; margin: 0 0 10px; overflow: hidden; animation: rise .25s ease both; }
+  .card { position: relative; background: var(--rock); border: 1px solid var(--rock-line); border-radius: 14px; padding: 14px 16px 12px; margin: 0 0 10px; overflow: hidden; animation: rise .25s ease; }
   @keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
   @media (prefers-reduced-motion: reduce) { .card { animation: none; } }
   /* 시그니처: 카드 위를 가로지르는 빛줄기. 발견일→마감일 사이에서 지금이 어디쯤인지. */
@@ -180,14 +180,16 @@
   .sheet .actions button { flex: 1; }
 
   /* ── 스와이프 · 선택 · 빠른 필터 ── */
-  .card { touch-action: pan-y; transition: transform .18s ease, opacity .18s ease; will-change: transform; }
-  .card.swiping { transition: none; }
-  .card .hint { position: absolute; top: 0; bottom: 0; width: 96px; display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .12s; }
-  .card .hint.l { right: 0; color: var(--rust); }
-  .card .hint.r { left: 0; color: var(--kelp); }
-  .card.show-l .hint.l, .card.show-r .hint.r { opacity: 1; }
-  .card.fly-l { transform: translateX(-120%) !important; opacity: 0; }
-  .card.fly-r { transform: translateX(120%) !important; opacity: 0; }
+  .swipe-row { position: relative; overflow: hidden; border-radius: 14px; margin-bottom: 10px; touch-action: pan-y pinch-zoom; }
+  .swipe-row .card { margin: 0; transform: translateX(var(--swipe-x, 0px)) rotate(var(--swipe-angle, 0deg)); transition: transform .22s ease, opacity .22s ease; }
+  .swipe-row .card.swiping { animation: none; transition: none; user-select: none; }
+  .swipe-hint { position: absolute; inset: 0; display: none; align-items: center; padding: 0 14px; font-size: 13px; font-weight: 600; pointer-events: none; opacity: var(--swipe-opacity, 0); }
+  .swipe-row[data-direction="left"] .swipe-hint.drop { display: flex; justify-content: flex-end; color: var(--rust); background: color-mix(in srgb, var(--rust) 14%, var(--rock)); }
+  .swipe-row[data-direction="right"] .swipe-hint.keep { display: flex; color: var(--kelp); background: color-mix(in srgb, var(--kelp) 14%, var(--rock)); }
+  .swipe-row .card.fly { opacity: 0; }
+  @media (prefers-reduced-motion: reduce) {
+    .swipe-row .card { --swipe-angle: 0deg !important; transition: none; }
+  }
   .card .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--lamp); margin-right: 2px; box-shadow: 0 0 6px var(--lamp); }
   .card.focused { outline: 2px solid var(--focus); outline-offset: 2px; }
   .chip.q { border-style: dashed; }
@@ -207,6 +209,8 @@
   .selbar .drop { color: var(--rust); }
   .keys { display: none; color: var(--ink-3); font-size: 12px; padding: 0 16px 8px; }
   @media (hover: hover) and (min-width: 700px) { .keys { display: block; } }
+  .swipe-help { display: none; color: var(--ink-2); font-size: 12px; padding: 0 16px 8px; }
+  body.can-swipe .swipe-help { display: block; }
   kbd { font-family: "IBM Plex Mono", monospace; font-size: 11px; padding: 1px 5px; border: 1px solid var(--rock-line); border-radius: 4px; background: var(--rock); }
 
   .skel { height: 132px; border-radius: 14px; background: linear-gradient(90deg, var(--rock) 0%, var(--sea-2) 50%, var(--rock) 100%); background-size: 200% 100%; animation: shimmer 1.2s infinite; margin-bottom: 10px; border: 1px solid var(--rock-line); }
@@ -246,6 +250,7 @@
 <div class="chips" id="cats"></div>
 <div class="lastrun" id="lastrun"></div>
 <div class="keys">단축키 <kbd>J</kbd><kbd>K</kbd> 이동 · <kbd>X</kbd> 버리기 · <kbd>Enter</kbd> 남기기 · <kbd>O</kbd> 원문 · <kbd>/</kbd> 검색</div>
+<div class="swipe-help">카드 밀기 · ← 버리기 · 남기기 →</div>
 
 <main id="main"><div class="skel"></div><div class="skel"></div><div class="skel"></div></main>
 <div class="selbar"><span class="n" id="selN">0개 선택</span><button id="selCancel">취소</button><button class="drop" id="selTrash">버리기</button></div>
@@ -333,16 +338,25 @@ async function updateJson(path, mutate, message) {
   throw new Error("저장이 계속 충돌해요. 잠시 후 다시 눌러주세요");
 }
 
-function statusOf(it) { const d = decisions[it.id]; return d ? d.status : (it.status || "new"); }
-function processedAt(it) { const d = decisions[it.id]; return d ? d.at : it.processed_at; }
+function isPastDeadline(it) { const d = dday(it.deadline); return d !== null && d < 0; }
+function autoTrashed(it) {
+  const decision = decisions[it.id];
+  return (decision?.status || it.status || "new") === "new" && !decision?.keep_expired && isPastDeadline(it);
+}
+function statusOf(it) { return autoTrashed(it) ? "trashed" : (decisions[it.id]?.status || it.status || "new"); }
+function processedAt(it) { return autoTrashed(it) ? it.deadline : (decisions[it.id]?.at || it.processed_at); }
 function notionUrl(it) { return links[it.id] || it.notion_url || null; }
 
 async function load() {
+  if (busy || $("#refresh").disabled) return;
+  const revision = decisionRevision;
   document.body.classList.remove("nosetup");
   $("#refresh").disabled = true;
   try {
-    let cfg;
-    [items, decisions, links, cfg] = await Promise.all([readJson(FILES.inbox, []), readJson(FILES.decisions, {}), readJson(FILES.links, {}), readJson("state/config.json", null)]);
+    const [nextItems, nextDecisions, nextLinks, cfg] = await Promise.all([readJson(FILES.inbox, []), readJson(FILES.decisions, {}), readJson(FILES.links, {}), readJson("state/config.json", null)]);
+    items = nextItems;
+    if (!busy && revision === decisionRevision) decisions = nextDecisions;
+    links = nextLinks;
     lastRun = cfg?.checked_at || null;
     for (const id of Object.keys(pending)) if (links[id] || Date.now() - pending[id].at > 600e3) delete pending[id];
     savePending();
@@ -400,6 +414,7 @@ function render() {
   for (const it of items) counts[statusOf(it)] = (counts[statusOf(it)] || 0) + 1;
   for (const k of Object.keys(counts)) $(`#n-${k}`).textContent = counts[k];
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("on", b.dataset.status === statusFilter));
+  document.body.classList.toggle("can-swipe", statusFilter === "new" && counts.new > 0 && !document.body.classList.contains("selecting"));
   const nToday = items.filter(i => statusOf(i) === "new" && i.first_seen === today()).length;
   const nSoon = items.filter(i => statusOf(i) === "new" && (d => d !== null && d >= 0 && d <= 7)(dday(i.deadline))).length;
   $("#sub").textContent = nToday || nSoon ? `오늘 ${nToday} · 마감 7일 ${nSoon}` : today().slice(5).replace("-", "/") + " 기준";
@@ -451,8 +466,8 @@ function card(it) {
     : `<span class="dday none">마감 미확인</span>`;
   const state = st === "added"
       ? (nurl ? `<div class="state added">✓ 노션 지원 이력에 있음 <a href="${esc(nurl)}" target="_blank" rel="noopener">열기 ↗</a></div>`
-              : `<div class="state pending">노션에 넣는 중…</div>`)
-    : st === "trashed" ? `<div class="state trashed">버림 · ${esc(processedAt(it) || "")}</div>` : "";
+              : pending[it.id] ? '<div class="state pending">노션에 넣는 중…</div>' : '<div class="state added">남김 · 노션 등록 대기</div>')
+    : st === "trashed" ? `<div class="state trashed">${autoTrashed(it) ? "마감 지나 자동으로 버림" : `버림 · ${esc(processedAt(it) || "")}`}</div>` : "";
   const first = ["대상", "혜택"].filter(k => s[k]), rest = ["활동", "자격"].filter(k => s[k]);
   const rows = [...first.map(k => `<dt>${k}</dt><dd class="clamp">${esc(s[k])}</dd>`),
                 ...rest.map(k => `<dt class="more-row">${k}</dt><dd class="more-row">${esc(s[k])}</dd>`)].join("");
@@ -462,72 +477,102 @@ function card(it) {
   const more = hasMore ? `<button class="expand" data-open="${it.id}">${isOpen ? "접기" : "자세히"}</button>` : "";
   const actions = st === "new"
     ? `<button class="drop" data-act="trash" data-id="${it.id}">버리기</button><a class="ghost" href="${esc(it.url)}" target="_blank" rel="noopener">원문</a><button class="keep" data-act="add" data-id="${it.id}">남기기 → 노션</button>`
-    : `<a class="ghost" href="${esc(it.url)}" target="_blank" rel="noopener">원문</a><span style="flex:1"></span><button class="ghost" data-act="restore" data-id="${it.id}">새로움으로 되돌리기</button>`;
+    : `<a class="ghost" href="${esc(it.url)}" target="_blank" rel="noopener">원문</a>${st === "added" && !nurl && !pending[it.id] ? `<button class="ghost" data-retry="${it.id}">노션 다시 요청</button>` : ""}<span style="flex:1"></span><button class="ghost" data-act="restore" data-id="${it.id}">새로움으로 되돌리기</button>`;
   const fresh = it.first_seen === today() ? `<span class="dot" title="오늘 들어옴"></span>` : "";
-  return `<article class="card ${st !== "new" ? "done" : ""} ${isOpen ? "open" : ""} ${picked.has(it.id) ? "picked" : ""} ${focusId === it.id ? "focused" : ""}" data-card="${it.id}" tabindex="-1">
-    ${beam}<span class="hint r">남기기</span><span class="hint l">버리기</span><span class="pick" aria-hidden="true"></span>
+  const article = `<article class="card ${st !== "new" ? "done" : ""} ${isOpen ? "open" : ""} ${picked.has(it.id) ? "picked" : ""} ${focusId === it.id ? "focused" : ""}" data-card="${it.id}" tabindex="-1">
+    ${beam}<span class="pick" aria-hidden="true"></span>
     <div class="meta">${fresh}<span class="cat">${esc(it.category)}</span><span>·</span><span class="src">${esc(it.source)}</span>${ddayEl}</div>
     <h2><a href="${esc(it.url)}" target="_blank" rel="noopener">${esc(it.title)}</a></h2>
     ${state}${whyEl}${body}${more}
     <div class="actions">${actions}</div>
   </article>`;
+  return st === "new" ? `<div class="swipe-row"><span class="swipe-hint drop" aria-hidden="true">← 버리기</span><span class="swipe-hint keep" aria-hidden="true">남기기 →</span>${article}</div>` : article;
 }
 
 let busy = false;
+let decisionRevision = 0;
 const picked = new Set();
 let focusId = null;
+
+function makeDecision(id, action) {
+  const status = { add: "added", trash: "trashed", restore: "new" }[action];
+  const item = items.find(it => it.id === id);
+  return { status, at: today(), ...(action === "restore" && item && isPastDeadline(item) ? { keep_expired: true } : {}) };
+}
 
 // 여러 개를 한 번에 버리기/되돌리기 (저장은 한 번)
 async function actMany(ids, action) {
   if (!ids.length) return;
   if (busy) { toast("앞 작업이 끝나면 눌러주세요"); return; }
   busy = true;
-  const to = { trash: "trashed", restore: "new" }[action];
-  const prev = {}; for (const id of ids) { prev[id] = decisions[id]; decisions[id] = { status: to, at: today() }; }
+  const prev = {}, changes = {};
+  for (const id of ids) {
+    prev[id] = decisions[id];
+    changes[id] = makeDecision(id, action);
+  }
+  Object.assign(decisions, changes);
   render();
   try {
-    await updateJson(FILES.decisions, d => { for (const id of ids) d[id] = { status: to, at: today() }; }, `inbox: ${action} ${ids.length}개`);
+    decisions = await updateJson(FILES.decisions, d => Object.assign(d, changes), `inbox: ${action} ${ids.length}개`);
+    decisionRevision++;
     toast(action === "trash" ? `${ids.length}개 버렸어요` : `${ids.length}개 되돌렸어요`, { label: "되돌리기", fn: () => actMany(ids, action === "trash" ? "restore" : "trash") });
   } catch (e) {
     for (const id of ids) { if (prev[id]) decisions[id] = prev[id]; else delete decisions[id]; }
-    render(); toast(e.message);
+    toast(e.message);
+  } finally {
+    busy = false;
+    render();
   }
-  busy = false;
 }
 
 async function act(id, action, silent) {
   if (busy) { toast("앞 작업이 끝나면 눌러주세요"); return; }
   busy = true;
-  const to = { add: "added", trash: "trashed", restore: "new" }[action];
   const prev = decisions[id];
-  decisions[id] = { status: to, at: today() };   // 화면은 즉시 바뀐다
+  const change = makeDecision(id, action);
+  let saved = false;
+  decisions[id] = change;
   render();
   try {
-    await updateJson(FILES.decisions, d => { d[id] = { status: to, at: today() }; }, `inbox: ${action} ${id}`);
+    decisions = await updateJson(FILES.decisions, d => { d[id] = change; }, `inbox: ${action} ${id}`);
+    decisionRevision++;
+    saved = true;
     if (action === "add") {
-      pending[id] = { at: Date.now() }; savePending();
-      const r = await gh("/dispatches", { method: "POST", body: JSON.stringify({ event_type: "inbox_action", client_payload: { id, action: "add" } }) });
-      if (r.status !== 204) { let m = ""; try { m = (await r.json()).message || ""; } catch (e) {} throw new Error(`노션 요청 실패 ${r.status}${m ? ": " + m : ""}`); }
-      toast("남겼어요. 노션 등록은 30초쯤 걸려요", { label: "되돌리기", fn: () => act(id, "restore", true) });
-      pollLinks(id);
+      if (!links[id]) await requestNotion(id);
+      toast(links[id] ? "남겼어요. 노션에서도 열 수 있어요." : "남겼어요. 노션 등록을 요청했어요.", { label: "되돌리기", fn: () => act(id, "restore", true) });
     } else if (action === "trash") {
       toast("버렸어요", { label: "되돌리기", fn: () => act(id, "restore", true) });
     } else if (!silent) toast("새로움으로 되돌렸어요");
   } catch (e) {
-    if (prev) decisions[id] = prev; else delete decisions[id];
-    render(); toast(e.message);
+    if (!saved) {
+      if (prev) decisions[id] = prev; else delete decisions[id];
+      toast(e.message);
+    } else {
+      toast("공고는 남겼어요. 남김 탭에서 노션 등록을 다시 요청할 수 있어요.");
+    }
+  } finally {
+    busy = false;
+    render();
   }
-  busy = false;
+}
+
+async function requestNotion(id) {
+  pending[id] = { at: Date.now() }; savePending(); render();
+  try {
+    const r = await gh("/dispatches", { method: "POST", body: JSON.stringify({ event_type: "inbox_action", client_payload: { id, action: "add" } }) });
+    if (r.status !== 204) throw new Error(`노션 요청 실패 ${r.status}`);
+    pollLinks(id);
+  } catch (e) {
+    delete pending[id]; savePending(); render();
+    throw e;
+  }
 }
 
 async function retryNotion(id) {
   try {
-    pending[id] = { at: Date.now() }; savePending(); render();
-    const r = await gh("/dispatches", { method: "POST", body: JSON.stringify({ event_type: "inbox_action", client_payload: { id, action: "add" } }) });
-    if (r.status !== 204) throw new Error(`요청 실패 ${r.status}`);
-    toast("다시 요청했어요. 30초쯤 뒤에 확인됩니다");
-    pollLinks(id);
-  } catch (e) { delete pending[id]; savePending(); render(); toast(e.message); }
+    await requestNotion(id);
+    toast("노션 등록을 다시 요청했어요");
+  } catch (e) { toast(e.message); }
 }
 
 async function pollLinks(id, tries = 12) {
@@ -536,6 +581,7 @@ async function pollLinks(id, tries = 12) {
     try { links = await readJson(FILES.links, {}); } catch (e) { continue; }
     if (links[id]) { delete pending[id]; savePending(); render(); toast("노션 지원 이력에 들어갔어요"); return; }
   }
+  delete pending[id]; savePending(); render();
 }
 
 document.addEventListener("click", e => {
@@ -566,28 +612,79 @@ $("#selTrash").onclick = async () => { const ids = [...picked]; setSelecting(fal
 
 // ── 스와이프: 왼쪽으로 밀면 버리기, 오른쪽으로 밀면 남기기 ──
 (() => {
-  let card = null, x0 = 0, y0 = 0, dx = 0, dragging = false;
-  const TH = 96;
-  document.addEventListener("touchstart", e => {
-    const c = e.target.closest(".card"); if (!c || document.body.classList.contains("selecting")) return;
-    const it = items.find(i => i.id === c.dataset.card); if (!it || statusOf(it) !== "new") return;
-    card = c; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; dx = 0; dragging = false;
-  }, { passive: true });
-  document.addEventListener("touchmove", e => {
+  const main = $("#main");
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  let gesture = null;
+  let suppressClick = false;
+  let finishing = false;
+
+  main.addEventListener("pointerdown", e => {
+    suppressClick = false;
+    if (busy || finishing || !e.isPrimary || e.button !== 0 || document.body.classList.contains("selecting")) return;
+    if (e.target.closest("button, input") || (e.pointerType === "mouse" && e.target.closest("a"))) return;
+    const card = e.target.closest(".swipe-row .card");
     if (!card) return;
-    const x = e.touches[0].clientX - x0, y = e.touches[0].clientY - y0;
-    if (!dragging) { if (Math.abs(x) < 10 || Math.abs(y) > Math.abs(x)) { if (Math.abs(y) > 10) card = null; return; } dragging = true; card.classList.add("swiping"); }
-    dx = x; card.style.transform = `translateX(${dx}px) rotate(${dx / 60}deg)`;
-    card.classList.toggle("show-l", dx < -30); card.classList.toggle("show-r", dx > 30);
-  }, { passive: true });
-  document.addEventListener("touchend", () => {
-    if (!card) return;
-    const c = card, id = c.dataset.card; card = null;
-    c.classList.remove("swiping");
-    if (dx <= -TH) { c.classList.add("fly-l"); setTimeout(() => act(id, "trash"), 160); }
-    else if (dx >= TH) { c.classList.add("fly-r"); setTimeout(() => act(id, "add"), 160); }
-    else { c.style.transform = ""; c.classList.remove("show-l", "show-r"); }
+    const row = card.parentElement;
+    const threshold = Math.max(66, Math.min(104, row.clientWidth * 0.24));
+    gesture = { card, row, threshold, pointer: e.pointerId, x: e.clientX, y: e.clientY, dx: 0, dragging: false };
   });
+
+  document.addEventListener("pointermove", e => {
+    if (!gesture || gesture.pointer !== e.pointerId) return;
+    const { card, row, threshold } = gesture;
+    const dx = e.clientX - gesture.x;
+    const dy = e.clientY - gesture.y;
+    if (!gesture.dragging) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) { gesture = null; return; }
+      if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+      gesture.dragging = true;
+      card.classList.add("swiping");
+      card.setPointerCapture(e.pointerId);
+      if (e.pointerType === "mouse") document.getSelection()?.removeAllRanges();
+    }
+    e.preventDefault();
+    gesture.dx = dx;
+    row.dataset.direction = dx < 0 ? "left" : "right";
+    row.style.setProperty("--swipe-opacity", Math.min(1, Math.abs(dx) / threshold));
+    card.style.setProperty("--swipe-x", `${dx}px`);
+    card.style.setProperty("--swipe-angle", `${Math.max(-6, Math.min(6, dx / 24))}deg`);
+  });
+
+  function finish(e) {
+    if (!gesture || gesture.pointer !== e.pointerId) return;
+    const { card, row, dx, threshold, dragging } = gesture;
+    gesture = null;
+    if (!dragging) return;
+    suppressClick = true;
+    card.classList.remove("swiping");
+    if (e.type !== "pointerup" || Math.abs(dx) < threshold || busy) {
+      card.style.removeProperty("--swipe-x");
+      card.style.removeProperty("--swipe-angle");
+      row.style.removeProperty("--swipe-opacity");
+      return;
+    }
+    finishing = true;
+    card.classList.add("fly");
+    card.style.setProperty("--swipe-x", dx < 0 ? "-112%" : "112%");
+    setTimeout(() => {
+      finishing = false;
+      card.classList.remove("fly");
+      card.style.removeProperty("--swipe-x");
+      card.style.removeProperty("--swipe-angle");
+      row.style.removeProperty("--swipe-opacity");
+      act(card.dataset.card, dx < 0 ? "trash" : "add");
+    }, reducedMotion.matches ? 0 : 220);
+  }
+
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    document.addEventListener(type, finish);
+  }
+  main.addEventListener("click", e => {
+    if (!suppressClick || e.detail === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    suppressClick = false;
+  }, true);
 })();
 
 // ── 키보드 (데스크톱) ──
