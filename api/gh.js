@@ -1,9 +1,9 @@
 // 이 함수가 배포된 프로젝트는 Vercel Authentication으로 모든 배포를 보호한다.
-// 앱이 실제로 쓰는 요청만 통과시킨다: 수신함 파일 4개 읽기, decisions.json 쓰기, 실행 요청 2종.
+// 앱이 실제로 쓰는 파일과 실행 요청만 통과시킨다.
 const REPO = "rkdals0121/notice-watcher";
 const READABLE = /^\/contents\/state\/(inbox|decisions|notion_links|config)\.json(\?.*)?$/;
 const WRITABLE = /^\/contents\/state\/decisions\.json$/;
-const EVENTS = new Set(["inbox_action", "watch_now"]);
+const EVENTS = new Set(["inbox_action", "inbox_sync", "watch_now"]);
 const { githubAppToken } = require("../lib/github-app");
 
 module.exports = async (req, res) => {

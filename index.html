@@ -94,9 +94,7 @@
   .section .cnt { color: var(--ink-3); font-size: 12px; }
   .section.urgent h3 { color: var(--lamp); }
 
-  .card { position: relative; background: var(--rock); border: 1px solid var(--rock-line); border-radius: 14px; padding: 14px 16px 12px; margin: 0 0 10px; overflow: hidden; animation: rise .25s ease; }
-  @keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
-  @media (prefers-reduced-motion: reduce) { .card { animation: none; } }
+  .card { position: relative; background: var(--rock); border: 1px solid var(--rock-line); border-radius: 14px; padding: 14px 16px 12px; margin: 0 0 10px; overflow: hidden; }
   /* 시그니처: 카드 위를 가로지르는 빛줄기. 발견일→마감일 사이에서 지금이 어디쯤인지. */
   .beam { position: absolute; left: 0; top: 0; height: 3px; width: var(--w, 0%); background: linear-gradient(90deg, var(--beam-start), var(--beam-end)); border-radius: 0 3px 3px 0; }
   .beam.over { background: var(--ink-3); }
@@ -181,15 +179,13 @@
 
   /* ── 스와이프 · 선택 · 빠른 필터 ── */
   .swipe-row { position: relative; overflow: hidden; border-radius: 14px; margin-bottom: 10px; touch-action: pan-y pinch-zoom; }
-  .swipe-row .card { margin: 0; transform: translateX(var(--swipe-x, 0px)) rotate(var(--swipe-angle, 0deg)); transition: transform .22s ease, opacity .22s ease; }
-  .swipe-row .card.swiping { animation: none; transition: none; user-select: none; }
+  .swipe-row .card { margin: 0; transform: translateX(var(--swipe-x, 0px)); transition: transform .13s ease-out; }
+  .swipe-row .card.swiping { transition: none; user-select: none; }
   .swipe-hint { position: absolute; inset: 0; display: none; align-items: center; padding: 0 14px; font-size: 13px; font-weight: 600; pointer-events: none; opacity: var(--swipe-opacity, 0); }
   .swipe-row[data-direction="left"] .swipe-hint.drop { display: flex; justify-content: flex-end; color: var(--rust); background: color-mix(in srgb, var(--rust) 14%, var(--rock)); }
   .swipe-row[data-direction="right"] .swipe-hint.keep { display: flex; color: var(--kelp); background: color-mix(in srgb, var(--kelp) 14%, var(--rock)); }
-  .swipe-row .card.fly { opacity: 0; }
-  @media (prefers-reduced-motion: reduce) {
-    .swipe-row .card { --swipe-angle: 0deg !important; transition: none; }
-  }
+  .departing { position: fixed; z-index: 1; pointer-events: none; margin: 0; }
+  @media (prefers-reduced-motion: reduce) { .swipe-row .card { transition: none; } }
   .card .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--lamp); margin-right: 2px; box-shadow: 0 0 6px var(--lamp); }
   .card.focused { outline: 2px solid var(--focus); outline-offset: 2px; }
   .chip.q { border-style: dashed; }
@@ -249,6 +245,7 @@
 </div>
 <div class="chips" id="cats"></div>
 <div class="lastrun" id="lastrun"></div>
+<div class="lastrun" id="syncStatus" role="status" hidden></div>
 <div class="keys">단축키 <kbd>J</kbd><kbd>K</kbd> 이동 · <kbd>X</kbd> 버리기 · <kbd>Enter</kbd> 남기기 · <kbd>O</kbd> 원문 · <kbd>/</kbd> 검색</div>
 <div class="swipe-help">카드 밀기 · ← 버리기 · 남기기 →</div>
 
@@ -261,16 +258,22 @@
 // 파일 세 개를 역할별로 나눠 쓴다. inbox(봇이 씀) / decisions(이 화면이 씀) / notion_links(봇이 씀).
 const OWNER = "rkdals0121", REPO = "notice-watcher";
 const FILES = { inbox: "state/inbox.json", decisions: "state/decisions.json", links: "state/notion_links.json" };
-const LS = { pending: "deungdae.pending", status: "deungdae.status", cat: "deungdae.cat", sort: "deungdae.sort" };
+const LS = { pending: "deungdae.pending", queue: "deungdae.decisions:", sync: "deungdae.notion-sync", status: "deungdae.status", cat: "deungdae.cat", sort: "deungdae.sort" };
 
 let items = [], decisions = {}, links = {}, pending = {}, lastRun = null;
 let statusFilter = "new", catFilter = "전체", sortMode = "deadline", query = "";
 const open = new Set();
+const queued = new Map();
+let notionSyncNeeded = false;
 try {
   statusFilter = localStorage.getItem(LS.status) || "new";
   catFilter = localStorage.getItem(LS.cat) || "전체";
   sortMode = localStorage.getItem(LS.sort) || "deadline";
   pending = JSON.parse(localStorage.getItem(LS.pending) || "{}");
+  notionSyncNeeded = localStorage.getItem(LS.sync) === "1";
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith(LS.queue)) queued.set(key.slice(LS.queue.length), JSON.parse(localStorage.getItem(key)));
+  }
 } catch (e) {}
 
 const $ = s => document.querySelector(s);
@@ -306,6 +309,7 @@ async function gh(path, opts = {}) {
   try {
     r = await fetch("/api/gh?p=" + encodeURIComponent(path), {
       ...opts,
+      signal: AbortSignal.timeout(18000),
       headers: { Accept: "application/vnd.github+json", ...(opts.body ? { "Content-Type": "application/json" } : {}), ...opts.headers },
     });
   } catch (e) {
@@ -339,23 +343,24 @@ async function updateJson(path, mutate, message) {
 }
 
 function isPastDeadline(it) { const d = dday(it.deadline); return d !== null && d < 0; }
+function decisionFor(it) { return queued.get(it.id) || decisions[it.id]; }
 function autoTrashed(it) {
-  const decision = decisions[it.id];
+  const decision = decisionFor(it);
   return (decision?.status || it.status || "new") === "new" && !decision?.keep_expired && isPastDeadline(it);
 }
-function statusOf(it) { return autoTrashed(it) ? "trashed" : (decisions[it.id]?.status || it.status || "new"); }
-function processedAt(it) { return autoTrashed(it) ? it.deadline : (decisions[it.id]?.at || it.processed_at); }
+function statusOf(it) { return autoTrashed(it) ? "trashed" : (decisionFor(it)?.status || it.status || "new"); }
+function processedAt(it) { return autoTrashed(it) ? it.deadline : (decisionFor(it)?.at || it.processed_at); }
 function notionUrl(it) { return links[it.id] || it.notion_url || null; }
 
 async function load() {
-  if (busy || $("#refresh").disabled) return;
+  if ($("#refresh").disabled) return;
   const revision = decisionRevision;
   document.body.classList.remove("nosetup");
   $("#refresh").disabled = true;
   try {
     const [nextItems, nextDecisions, nextLinks, cfg] = await Promise.all([readJson(FILES.inbox, []), readJson(FILES.decisions, {}), readJson(FILES.links, {}), readJson("state/config.json", null)]);
     items = nextItems;
-    if (!busy && revision === decisionRevision) decisions = nextDecisions;
+    if (revision === decisionRevision) decisions = nextDecisions;
     links = nextLinks;
     lastRun = cfg?.checked_at || null;
     for (const id of Object.keys(pending)) if (links[id] || Date.now() - pending[id].at > 600e3) delete pending[id];
@@ -409,7 +414,7 @@ function bucket(it) {
 }
 const BUCKETS = ["이번 주 마감", "이번 달", "그 이후", "마감 미확인", "마감 지남"];
 
-function render() {
+function render(keepCards = false) {
   const counts = { new: 0, added: 0, trashed: 0 };
   for (const it of items) counts[statusOf(it)] = (counts[statusOf(it)] || 0) + 1;
   for (const k of Object.keys(counts)) $(`#n-${k}`).textContent = counts[k];
@@ -432,6 +437,16 @@ function render() {
   $("#selN").textContent = `${picked.size}개 선택`;
 
   $("#lastrun").textContent = lastRun ? `마지막 게시판 확인 ${lastRun.slice(5).replace("-", "/")} · 2시간마다 자동` : "";
+  if (keepCards && $("#main .card")) {
+    for (const section of document.querySelectorAll("#main .section")) {
+      let count = 0;
+      for (let row = section.nextElementSibling; row?.matches(".swipe-row"); row = row.nextElementSibling) count++;
+      if (count) section.querySelector(".cnt").textContent = count;
+      else section.remove();
+    }
+    document.querySelectorAll("#main .card").forEach(el => el.classList.toggle("focused", el.dataset.card === focusId));
+    return;
+  }
   const list = visible();
   if (!list.length) {
     const msg = query ? `<b>"${esc(query)}"</b>에 맞는 공고가 없어요` :
@@ -489,100 +504,173 @@ function card(it) {
   return st === "new" ? `<div class="swipe-row"><span class="swipe-hint drop" aria-hidden="true">← 버리기</span><span class="swipe-hint keep" aria-hidden="true">남기기 →</span>${article}</div>` : article;
 }
 
-let busy = false;
 let decisionRevision = 0;
+let saving = false, saveTimer, syncTimer, polling = false, syncingNotion = false;
+let retryDelay = 1500;
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const picked = new Set();
 let focusId = null;
 
 function makeDecision(id, action) {
   const status = { add: "added", trash: "trashed", restore: "new" }[action];
   const item = items.find(it => it.id === id);
-  return { status, at: today(), ...(action === "restore" && item && isPastDeadline(item) ? { keep_expired: true } : {}) };
+  const revision = `${Date.now()}-${crypto.randomUUID()}`;
+  return { status, at: today(), revision, ...(action === "restore" && item && isPastDeadline(item) ? { keep_expired: true } : {}) };
 }
 
-// 여러 개를 한 번에 버리기/되돌리기 (저장은 한 번)
-async function actMany(ids, action) {
-  if (!ids.length) return;
-  if (busy) { toast("앞 작업이 끝나면 눌러주세요"); return; }
-  busy = true;
-  const prev = {}, changes = {};
-  for (const id of ids) {
-    prev[id] = decisions[id];
-    changes[id] = makeDecision(id, action);
-  }
-  Object.assign(decisions, changes);
-  render();
+function scheduleSave(delay = 160) {
+  if (saving || !queued.size) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flushDecisions, delay);
+}
+
+async function flushDecisions() {
+  if (saving || !queued.size) return;
+  saving = true;
+  const batch = new Map(queued);
+  let delay = 0;
   try {
-    decisions = await updateJson(FILES.decisions, d => Object.assign(d, changes), `inbox: ${action} ${ids.length}개`);
+    decisions = await updateJson(FILES.decisions, data => {
+      for (const [id, decision] of batch) {
+        if (!data[id]?.revision || data[id].revision <= decision.revision) data[id] = decision;
+      }
+    }, `inbox: ${batch.size}개 처리`);
     decisionRevision++;
-    toast(action === "trash" ? `${ids.length}개 버렸어요` : `${ids.length}개 되돌렸어요`, { label: "되돌리기", fn: () => actMany(ids, action === "trash" ? "restore" : "trash") });
+    for (const [id, decision] of batch) {
+      if (queued.get(id)?.revision !== decision.revision) continue;
+      if (decisions[id]?.status === "added" && !links[id]) {
+        notionSyncNeeded = true;
+        remember(LS.sync, "1");
+        pending[id] = { at: Date.now() };
+      }
+      queued.delete(id);
+      try {
+        const key = LS.queue + id;
+        if (JSON.parse(localStorage.getItem(key))?.revision === decision.revision) localStorage.removeItem(key);
+      } catch (e) {}
+    }
+    savePending();
+    if (notionSyncNeeded) scheduleNotion();
+    $("#syncStatus").hidden = true;
+    retryDelay = 1500;
   } catch (e) {
-    for (const id of ids) { if (prev[id]) decisions[id] = prev[id]; else delete decisions[id]; }
-    toast(e.message);
+    $("#syncStatus").textContent = "아직 저장하지 못한 처리가 있어요. 자동으로 다시 시도합니다.";
+    $("#syncStatus").hidden = false;
+    delay = retryDelay;
+    retryDelay = Math.min(retryDelay * 2, 30000);
   } finally {
-    busy = false;
-    render();
+    saving = false;
+    scheduleSave(delay);
   }
 }
 
-async function act(id, action, silent) {
-  if (busy) { toast("앞 작업이 끝나면 눌러주세요"); return; }
-  busy = true;
-  const prev = decisions[id];
-  const change = makeDecision(id, action);
-  let saved = false;
-  decisions[id] = change;
-  render();
+function removeCard(row, action, animate) {
+  const rect = row.getBoundingClientRect();
+  row.remove();
+  if (!animate || reducedMotion.matches || rect.bottom <= 0 || rect.top >= innerHeight) return;
+  row.classList.add("departing");
+  row.inert = true;
+  Object.assign(row.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px` });
+  document.body.append(row);
+  const offset = action === "add" ? 35 : -35;
+  row.animate([{ opacity: 1 }, { opacity: 0, transform: `translateX(${offset}px)` }],
+    { duration: 115, easing: "ease-out" }).finished.then(() => row.remove(), () => row.remove());
+}
+
+function actMany(ids, action, silent = false) {
+  if (!ids.length) return;
+  const main = $("#main");
+  let removed = 0;
+  for (const id of ids) {
+    const change = makeDecision(id, action);
+    queued.set(id, change);
+    remember(LS.queue + id, JSON.stringify(change));
+    const card = main.querySelector(`[data-card="${CSS.escape(id)}"]`);
+    const item = items.find(it => it.id === id);
+    if (card && item && statusOf(item) !== statusFilter) {
+      removeCard(card.closest(".swipe-row") || card, action, ids.length === 1 && action !== "restore");
+      removed++;
+    }
+  }
+  render(removed === ids.length);
+  scheduleSave();
+  if (silent) return;
+  const count = ids.length === 1 ? "" : `${ids.length}개 `;
+  if (action === "restore") toast(`${count}되돌렸어요`);
+  else toast(`${count}${action === "add" ? "남겼어요" : "버렸어요"}`,
+    { label: "되돌리기", fn: () => actMany(ids, "restore", true) });
+}
+
+function act(id, action) { actMany([id], action); }
+
+function scheduleNotion(delay = 420) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { syncTimer = null; requestNotion(); }, delay);
+}
+
+async function requestNotion() {
+  if (syncingNotion || !notionSyncNeeded) return;
+  syncingNotion = true;
+  notionSyncNeeded = false;
   try {
-    decisions = await updateJson(FILES.decisions, d => { d[id] = change; }, `inbox: ${action} ${id}`);
-    decisionRevision++;
-    saved = true;
-    if (action === "add") {
-      if (!links[id]) await requestNotion(id);
-      toast(links[id] ? "남겼어요. 노션에서도 열 수 있어요." : "남겼어요. 노션 등록을 요청했어요.", { label: "되돌리기", fn: () => act(id, "restore", true) });
-    } else if (action === "trash") {
-      toast("버렸어요", { label: "되돌리기", fn: () => act(id, "restore", true) });
-    } else if (!silent) toast("새로움으로 되돌렸어요");
+    const r = await gh("/dispatches", { method: "POST", body: JSON.stringify({ event_type: "inbox_sync" }) });
+    if (r.status !== 204) throw new Error(`노션 요청 실패 ${r.status}`);
+    if (!notionSyncNeeded) remember(LS.sync, "0");
+    pollLinks();
   } catch (e) {
-    if (!saved) {
-      if (prev) decisions[id] = prev; else delete decisions[id];
-      toast(e.message);
-    } else {
-      toast("공고는 남겼어요. 남김 탭에서 노션 등록을 다시 요청할 수 있어요.");
+    notionSyncNeeded = true;
+    scheduleNotion(10000);
+  } finally {
+    syncingNotion = false;
+    if (notionSyncNeeded && !syncTimer) scheduleNotion();
+  }
+}
+
+function retryNotion(id) {
+  pending[id] = { at: Date.now() }; savePending();
+  notionSyncNeeded = true;
+  remember(LS.sync, "1");
+  render();
+  scheduleNotion(0);
+}
+
+async function pollLinks() {
+  if (polling) return;
+  polling = true;
+  try {
+    for (let attempt = 0; attempt < 18 && Object.keys(pending).length; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 6000));
+      try { links = await readJson(FILES.links, {}); } catch (e) { continue; }
+      let changed = false;
+      for (const id of Object.keys(pending)) {
+        if (links[id] || Date.now() - pending[id].at > 105000) {
+          delete pending[id];
+          changed = true;
+        }
+      }
+      if (changed) {
+        savePending();
+        if (statusFilter === "added") render();
+      }
     }
   } finally {
-    busy = false;
-    render();
+    polling = false;
   }
 }
 
-async function requestNotion(id) {
-  pending[id] = { at: Date.now() }; savePending(); render();
-  try {
-    const r = await gh("/dispatches", { method: "POST", body: JSON.stringify({ event_type: "inbox_action", client_payload: { id, action: "add" } }) });
-    if (r.status !== 204) throw new Error(`노션 요청 실패 ${r.status}`);
-    pollLinks(id);
-  } catch (e) {
-    delete pending[id]; savePending(); render();
-    throw e;
+addEventListener("online", () => { scheduleSave(0); if (notionSyncNeeded) scheduleNotion(0); });
+addEventListener("storage", e => {
+  if (!e.key?.startsWith(LS.queue)) return;
+  const id = e.key.slice(LS.queue.length);
+  if (e.newValue) {
+    queued.set(id, JSON.parse(e.newValue));
+    scheduleSave();
+  } else {
+    if (e.oldValue) decisions[id] = JSON.parse(e.oldValue);
+    queued.delete(id);
   }
-}
-
-async function retryNotion(id) {
-  try {
-    await requestNotion(id);
-    toast("노션 등록을 다시 요청했어요");
-  } catch (e) { toast(e.message); }
-}
-
-async function pollLinks(id, tries = 12) {
-  for (let i = 0; i < tries; i++) {
-    await new Promise(r => setTimeout(r, 8000));
-    try { links = await readJson(FILES.links, {}); } catch (e) { continue; }
-    if (links[id]) { delete pending[id]; savePending(); render(); toast("노션 지원 이력에 들어갔어요"); return; }
-  }
-  delete pending[id]; savePending(); render();
-}
+  if (items.length) render();
+});
 
 document.addEventListener("click", e => {
   const card = e.target.closest(".card");
@@ -608,25 +696,23 @@ function setSelecting(on) {
 }
 $("#selectMode").onclick = () => setSelecting(!document.body.classList.contains("selecting"));
 $("#selCancel").onclick = () => setSelecting(false);
-$("#selTrash").onclick = async () => { const ids = [...picked]; setSelecting(false); await actMany(ids, "trash"); };
+$("#selTrash").onclick = () => { const ids = [...picked]; setSelecting(false); actMany(ids, "trash"); };
 
 // ── 스와이프: 왼쪽으로 밀면 버리기, 오른쪽으로 밀면 남기기 ──
 (() => {
   const main = $("#main");
-  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   let gesture = null;
   let suppressClick = false;
-  let finishing = false;
 
   main.addEventListener("pointerdown", e => {
     suppressClick = false;
-    if (busy || finishing || !e.isPrimary || e.button !== 0 || document.body.classList.contains("selecting")) return;
+    if (!e.isPrimary || e.button !== 0 || document.body.classList.contains("selecting")) return;
     if (e.target.closest("button, input") || (e.pointerType === "mouse" && e.target.closest("a"))) return;
     const card = e.target.closest(".swipe-row .card");
     if (!card) return;
     const row = card.parentElement;
-    const threshold = Math.max(66, Math.min(104, row.clientWidth * 0.24));
-    gesture = { card, row, threshold, pointer: e.pointerId, x: e.clientX, y: e.clientY, dx: 0, dragging: false };
+    const threshold = Math.max(48, Math.min(78, row.clientWidth * 0.19));
+    gesture = { card, row, threshold, pointer: e.pointerId, x: e.clientX, y: e.clientY, dx: 0, dragging: false, started: performance.now() };
   });
 
   document.addEventListener("pointermove", e => {
@@ -647,33 +733,22 @@ $("#selTrash").onclick = async () => { const ids = [...picked]; setSelecting(fal
     row.dataset.direction = dx < 0 ? "left" : "right";
     row.style.setProperty("--swipe-opacity", Math.min(1, Math.abs(dx) / threshold));
     card.style.setProperty("--swipe-x", `${dx}px`);
-    card.style.setProperty("--swipe-angle", `${Math.max(-6, Math.min(6, dx / 24))}deg`);
   });
 
   function finish(e) {
     if (!gesture || gesture.pointer !== e.pointerId) return;
-    const { card, row, dx, threshold, dragging } = gesture;
+    const { card, row, dx, threshold, dragging, started } = gesture;
     gesture = null;
     if (!dragging) return;
     suppressClick = true;
     card.classList.remove("swiping");
-    if (e.type !== "pointerup" || Math.abs(dx) < threshold || busy) {
+    const flick = Math.abs(dx) >= 34 && performance.now() - started < 180;
+    if (e.type !== "pointerup" || (Math.abs(dx) < threshold && !flick)) {
       card.style.removeProperty("--swipe-x");
-      card.style.removeProperty("--swipe-angle");
       row.style.removeProperty("--swipe-opacity");
       return;
     }
-    finishing = true;
-    card.classList.add("fly");
-    card.style.setProperty("--swipe-x", dx < 0 ? "-112%" : "112%");
-    setTimeout(() => {
-      finishing = false;
-      card.classList.remove("fly");
-      card.style.removeProperty("--swipe-x");
-      card.style.removeProperty("--swipe-angle");
-      row.style.removeProperty("--swipe-opacity");
-      act(card.dataset.card, dx < 0 ? "trash" : "add");
-    }, reducedMotion.matches ? 0 : 220);
+    act(card.dataset.card, dx < 0 ? "trash" : "add");
   }
 
   for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
@@ -710,8 +785,8 @@ document.addEventListener("keydown", e => {
 let lastLoad = Date.now();
 const origLoad = load;
 load = async function () { await origLoad(); lastLoad = Date.now(); };
-setInterval(() => { if (!document.hidden && !busy && Date.now() - lastLoad > 5 * 60e3) load(); }, 30e3);
-document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - lastLoad > 60e3 && !busy) load(); });
+setInterval(() => { if (!document.hidden && Date.now() - lastLoad > 5 * 60e3) load(); }, 30e3);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - lastLoad > 60e3) load(); });
 $("#q").addEventListener("input", e => { query = e.target.value.trim().toLowerCase(); render(); });
 $("#sort").onclick = () => { sortMode = sortMode === "deadline" ? "recent" : "deadline"; remember(LS.sort, sortMode); render(); };
 $("#refresh").onclick = () => load();
@@ -795,7 +870,13 @@ async function openSettings() {
 }
 $("#settings").onclick = openSettings;
 $("#settingsDlg").addEventListener("click", e => { if (e.target === e.currentTarget) e.currentTarget.close(); });
-if (location.hostname !== "rkdals0121.github.io" && location.hostname !== "deungdae-livid.vercel.app") load();
+if (location.hostname !== "rkdals0121.github.io" && location.hostname !== "deungdae-livid.vercel.app") {
+  load().then(() => {
+    scheduleSave(0);
+    if (notionSyncNeeded) scheduleNotion(0);
+    else if (Object.keys(pending).length) pollLinks();
+  });
+}
 </script>
 </body>
 </html>
